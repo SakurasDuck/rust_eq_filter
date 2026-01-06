@@ -1,0 +1,10 @@
+[package]
+name = "iir_filter_viewer"
+version = "0.1.0"
+edition = "2021"
+description = "2nd Order IIR Filter Frequency Response Visualizer"
+
+[dependencies]
+eframe = "0.29"
+egui_plot = "0.29"
+num-complex = "0.4"
