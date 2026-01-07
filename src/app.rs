@@ -5,13 +5,28 @@ use egui_plot::{Line, Plot, PlotPoints, Points};
 
 use crate::biquad::{BiquadCoeffs, FilterType};
 use crate::frequency_response::{calculate_response, FrequencyPoint};
+use crate::geq::Geq;
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum AppMode {
+    Single,
+    Geq,
+}
 
 /// Main application state
 pub struct FilterApp {
+    mode: AppMode,
+
+    // Single Filter State
     filter_type: FilterType,
-    frequency: f64,   // Hz (20-20000)
-    q: f64,           // Quality factor (0.1-20)
-    gain_db: f64,     // dB (-24 to +24)
+    frequency: f64, // Hz (20-20000)
+    q: f64,         // Quality factor (0.1-20)
+    gain_db: f64,   // dB (-24 to +24)
+
+    // GEQ State
+    geq: Geq,
+    selected_band_index: usize,
+
     sample_rate: f64, // Hz
     show_phase: bool,
     // Cached response data
@@ -23,12 +38,18 @@ pub struct FilterApp {
 
 impl Default for FilterApp {
     fn default() -> Self {
+        let sample_rate = 44100.0;
         let mut app = Self {
+            mode: AppMode::Single,
             filter_type: FilterType::PeakingEQ, // 默认 Peaking EQ
             frequency: 1000.0,                  // f0 = 1000 Hz
-            q: 1.4,                             // Q = 1.4
+            q: 1.414,                           // Q = 1.414
             gain_db: 6.0,                       // gain_db = 6 dB
-            sample_rate: 44100.0,               // fs = 44100 Hz
+
+            geq: Geq::new(8, sample_rate), // Default 8 bands
+            selected_band_index: 0,
+
+            sample_rate, // fs = 44100 Hz
             show_phase: false,
             response: Vec::new(),
             needs_update: true,
@@ -42,14 +63,22 @@ impl Default for FilterApp {
 impl FilterApp {
     fn update_response(&mut self) {
         if self.needs_update {
-            let coeffs = BiquadCoeffs::calculate(
-                self.filter_type,
-                self.frequency,
-                self.q,
-                self.gain_db,
-                self.sample_rate,
-            );
-            self.response = calculate_response(&coeffs, self.sample_rate, 512, true);
+            match self.mode {
+                AppMode::Single => {
+                    let coeffs = BiquadCoeffs::calculate(
+                        self.filter_type,
+                        self.frequency,
+                        self.q,
+                        self.gain_db,
+                        self.sample_rate,
+                    );
+                    self.response = calculate_response(&coeffs, self.sample_rate, 512, true);
+                }
+                AppMode::Geq => {
+                    self.geq.sample_rate = self.sample_rate; // Ensure sample rate is synced
+                    self.response = self.geq.calculate_response(512, true);
+                }
+            }
             self.needs_update = false;
         }
     }
@@ -58,6 +87,28 @@ impl FilterApp {
         ui.heading("Filter Parameters");
         ui.add_space(10.0);
 
+        // Mode Selection
+        ui.horizontal(|ui| {
+            ui.label("Mode:");
+            ui.radio_value(&mut self.mode, AppMode::Single, "Single Filter");
+            ui.radio_value(&mut self.mode, AppMode::Geq, "GEQ 1-15Band");
+        });
+
+        if ui.button("Force Update").clicked() {
+            self.needs_update = true;
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(10.0);
+
+        match self.mode {
+            AppMode::Single => self.render_single_controls(ui),
+            AppMode::Geq => self.render_geq_controls(ui),
+        }
+    }
+
+    fn render_single_controls(&mut self, ui: &mut egui::Ui) {
         // Filter type selection
         ui.horizontal(|ui| {
             ui.label("Type:");
@@ -131,7 +182,111 @@ impl FilterApp {
                 }
             });
         });
+    }
 
+    fn render_geq_controls(&mut self, ui: &mut egui::Ui) {
+        // Number of bands
+        ui.horizontal(|ui| {
+            ui.label("Number of bands:");
+            let mut num_bands = self.geq.bands.len();
+            if ui.add(egui::Slider::new(&mut num_bands, 1..=15)).changed() {
+                // Resize logic
+                if num_bands != self.geq.bands.len() {
+                    self.geq = Geq::new(num_bands, self.sample_rate);
+                    self.selected_band_index = 0;
+                    self.needs_update = true;
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // Band Selector
+        ui.horizontal(|ui| {
+            ui.label("Edit Band:");
+            for i in 0..self.geq.bands.len() {
+                if ui
+                    .selectable_label(self.selected_band_index == i, format!("{}", i + 1))
+                    .clicked()
+                {
+                    self.selected_band_index = i;
+                }
+            }
+        });
+
+        ui.separator();
+
+        if let Some(band) = self.geq.bands.get_mut(self.selected_band_index) {
+            ui.label(format!("Band {} Parameters", self.selected_band_index + 1));
+            ui.add_space(4.0);
+
+            // Enabled Toggle
+            if ui.checkbox(&mut band.enabled, "Enabled").changed() {
+                self.needs_update = true;
+            }
+
+            // Type
+            ui.horizontal(|ui| {
+                ui.label("Type:");
+                egui::ComboBox::from_id_salt("geq_band_type")
+                    .selected_text(band.filter_type.name())
+                    .show_ui(ui, |ui| {
+                        for ft in FilterType::ALL {
+                            if ui
+                                .selectable_label(band.filter_type == ft, ft.name())
+                                .clicked()
+                            {
+                                band.filter_type = ft;
+                                self.needs_update = true;
+                            }
+                        }
+                    });
+            });
+
+            // Frequency
+            ui.horizontal(|ui| {
+                ui.label("Frequency:");
+                let log_freq = band.frequency.log10();
+                let mut new_log_freq = log_freq;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut new_log_freq, 1.301..=4.301) // 20Hz to 20kHz
+                            .text("Hz")
+                            .custom_formatter(|v, _| format!("{:.0}", 10.0_f64.powf(v))),
+                    )
+                    .changed()
+                {
+                    band.frequency = 10.0_f64.powf(new_log_freq);
+                    self.needs_update = true;
+                }
+            });
+
+            // Q
+            ui.horizontal(|ui| {
+                ui.label("Q Factor:");
+                if ui
+                    .add(
+                        egui::Slider::new(&mut band.q, 0.1..=20.0)
+                            .logarithmic(true)
+                            .text("Q"),
+                    )
+                    .changed()
+                {
+                    self.needs_update = true;
+                }
+            });
+
+            // Gain
+            ui.horizontal(|ui| {
+                ui.label("Gain:");
+                if ui
+                    .add(egui::Slider::new(&mut band.gain_db, -24.0..=24.0).text("dB"))
+                    .changed()
+                {
+                    self.needs_update = true;
+                }
+            });
+        }
         ui.add_space(8.0);
 
         // Sample rate selection
@@ -166,10 +321,26 @@ impl FilterApp {
 
         // Current values display
         ui.heading("Current Values");
-        ui.label(format!("Fc: {:.1} Hz", self.frequency));
-        ui.label(format!("Q: {:.3}", self.q));
-        if needs_gain {
-            ui.label(format!("Gain: {:.1} dB", self.gain_db));
+        match self.mode {
+            AppMode::Single => {
+                ui.label(format!("Fc: {:.1} Hz", self.frequency));
+                ui.label(format!("Q: {:.3}", self.q));
+                let needs_gain = matches!(
+                    self.filter_type,
+                    FilterType::PeakingEQ | FilterType::LowShelf | FilterType::HighShelf
+                );
+                if needs_gain {
+                    ui.label(format!("Gain: {:.1} dB", self.gain_db));
+                }
+            }
+            AppMode::Geq => {
+                ui.label(format!("Band: {}", self.selected_band_index + 1));
+                if let Some(band) = self.geq.bands.get(self.selected_band_index) {
+                    ui.label(format!("Fc: {:.1} Hz", band.frequency));
+                    ui.label(format!("Q: {:.3}", band.q));
+                    ui.label(format!("Gain: {:.1} dB", band.gain_db));
+                }
+            }
         }
 
         ui.add_space(16.0);
@@ -190,12 +361,6 @@ impl FilterApp {
     }
 
     fn render_plot(&mut self, ui: &mut egui::Ui) {
-        // Check if gain adjustment is relevant for this filter type
-        let needs_gain = matches!(
-            self.filter_type,
-            FilterType::PeakingEQ | FilterType::LowShelf | FilterType::HighShelf
-        );
-
         // Magnitude only (simplified for dragging)
         let magnitude_points: PlotPoints = self
             .response
@@ -209,7 +374,18 @@ impl FilterApp {
             .width(2.0);
 
         // Control point marker (shows current Fc/Gain position)
-        let control_point = Points::new(vec![[self.frequency.log10(), self.gain_db]])
+        let (current_freq, current_gain) = match self.mode {
+            AppMode::Single => (self.frequency, self.gain_db),
+            AppMode::Geq => {
+                if let Some(band) = self.geq.bands.get(self.selected_band_index) {
+                    (band.frequency, band.gain_db)
+                } else {
+                    (1000.0, 0.0)
+                }
+            }
+        };
+
+        let control_point = Points::new(vec![[current_freq.log10(), current_gain]])
             .name("Control")
             .color(egui::Color32::from_rgb(255, 100, 100))
             .radius(8.0);
@@ -232,17 +408,36 @@ impl FilterApp {
                 // Handle drag interaction
                 if plot_ui.response().dragged() {
                     if let Some(pos) = plot_ui.pointer_coordinate() {
-                        // Update frequency from x position (log scale)
-                        let new_freq = 10.0_f64.powf(pos.x).clamp(20.0, 20000.0);
-                        self.frequency = new_freq;
+                        match self.mode {
+                            AppMode::Single => {
+                                // Update frequency from x position (log scale)
+                                let new_freq = 10.0_f64.powf(pos.x).clamp(20.0, 20000.0);
+                                self.frequency = new_freq;
 
-                        // Update gain from y position (only for applicable filters)
-                        if needs_gain {
-                            self.gain_db = pos.y.clamp(-24.0, 24.0);
+                                let needs_gain = matches!(
+                                    self.filter_type,
+                                    FilterType::PeakingEQ
+                                        | FilterType::LowShelf
+                                        | FilterType::HighShelf
+                                );
+                                // Update gain from y position (only for applicable filters)
+                                if needs_gain {
+                                    self.gain_db = pos.y.clamp(-24.0, 24.0);
+                                }
+                                self.needs_update = true;
+                                self.is_dragging = true;
+                            }
+                            AppMode::Geq => {
+                                if let Some(band) = self.geq.bands.get_mut(self.selected_band_index)
+                                {
+                                    let new_freq = 10.0_f64.powf(pos.x).clamp(20.0, 20000.0);
+                                    band.frequency = new_freq;
+                                    band.gain_db = pos.y.clamp(-24.0, 24.0);
+                                    self.needs_update = true;
+                                    self.is_dragging = true;
+                                }
+                            }
                         }
-
-                        self.needs_update = true;
-                        self.is_dragging = true;
                     }
                 } else {
                     self.is_dragging = false;
@@ -251,14 +446,31 @@ impl FilterApp {
                 // Also handle click to set position
                 if plot_ui.response().clicked() {
                     if let Some(pos) = plot_ui.pointer_coordinate() {
-                        let new_freq = 10.0_f64.powf(pos.x).clamp(20.0, 20000.0);
-                        self.frequency = new_freq;
-
-                        if needs_gain {
-                            self.gain_db = pos.y.clamp(-24.0, 24.0);
+                        match self.mode {
+                            AppMode::Single => {
+                                let new_freq = 10.0_f64.powf(pos.x).clamp(20.0, 20000.0);
+                                self.frequency = new_freq;
+                                let needs_gain = matches!(
+                                    self.filter_type,
+                                    FilterType::PeakingEQ
+                                        | FilterType::LowShelf
+                                        | FilterType::HighShelf
+                                );
+                                if needs_gain {
+                                    self.gain_db = pos.y.clamp(-24.0, 24.0);
+                                }
+                                self.needs_update = true;
+                            }
+                            AppMode::Geq => {
+                                if let Some(band) = self.geq.bands.get_mut(self.selected_band_index)
+                                {
+                                    let new_freq = 10.0_f64.powf(pos.x).clamp(20.0, 20000.0);
+                                    band.frequency = new_freq;
+                                    band.gain_db = pos.y.clamp(-24.0, 24.0);
+                                    self.needs_update = true;
+                                }
+                            }
                         }
-
-                        self.needs_update = true;
                     }
                 }
             });

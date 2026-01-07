@@ -5,6 +5,7 @@
 mod app;
 mod biquad;
 mod frequency_response;
+mod geq;
 
 use app::FilterApp;
 

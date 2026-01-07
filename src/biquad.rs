@@ -63,7 +63,7 @@ impl Default for BiquadCoeffs {
 
 impl BiquadCoeffs {
     /// Calculate biquad coefficients using RBJ Audio EQ Cookbook formulas
-    /// 
+    ///
     /// # Arguments
     /// * `filter_type` - Type of filter
     /// * `fc` - Cutoff/center frequency in Hz
@@ -164,5 +164,76 @@ impl BiquadCoeffs {
             a1: a1 / a0,
             a2: a2 / a0,
         }
+    }
+    pub fn to_cram(&self, shift: u8) -> [i32; 5] {
+        let fix = |v: f64| fix24(v, shift);
+
+        // Spec Mapping:
+        // C[0] = a2 (RBJ b2)
+        // C[1] = a1 (RBJ b1)
+        // C[2] = -b2 (RBJ -a2)
+        // C[3] = -b1 (RBJ -a1)
+        // C[4] = a0 (RBJ b0)
+
+        [
+            fix(self.b2),
+            fix(self.b1),
+            fix(-self.a2),
+            fix(-self.a1),
+            fix(self.b0),
+        ]
+    }
+}
+
+/// Convert float to 24-bit fixed point with specified shift
+/// Range: [-2^shift, 2^shift)
+fn fix24(value: f64, shift: u8) -> i32 {
+    let scale = 2.0_f64.powi(23 - shift as i32);
+    let scaled = value * scale;
+
+    // Clamp to 24-bit signed range [-8388608, 8388607]
+    let max = 8388607.0;
+    let min = -8388608.0;
+
+    scaled.round().clamp(min, max) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fix24_conversion() {
+        // Shift 1: Range +/- 2.0. Scale = 2^22 = 4194304
+        let shift = 1;
+
+        assert_eq!(fix24(0.0, shift), 0);
+        assert_eq!(fix24(1.0, shift), 4194304);
+        assert_eq!(fix24(-1.0, shift), -4194304);
+        assert_eq!(fix24(1.5, shift), 6291456); // 1.5 * 2^22
+
+        // Saturation
+        assert_eq!(fix24(2.0, shift), 8388607); // Max pos (saturated slightly below 2.0 strictly speaking if 2^23 was limit, but range is usually exclusive at top, here we clamp)
+        assert_eq!(fix24(3.0, shift), 8388607);
+        assert_eq!(fix24(-2.0, shift), -8388608);
+        assert_eq!(fix24(-3.0, shift), -8388608);
+    }
+
+    #[test]
+    fn test_to_cram_passthrough() {
+        // Identity filter coeffs: b0=1, a0=1, others 0
+        let coeffs = BiquadCoeffs {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+        };
+
+        // Shift 1
+        let cram = coeffs.to_cram(1);
+        // Expect: [b2, b1, -a2, -a1, b0] -> [0, 0, 0, 0, 1.0]
+        // 1.0 @ Shift 1 = 4194304
+        assert_eq!(cram, [0, 0, 0, 0, 4194304]);
     }
 }

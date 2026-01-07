@@ -52,12 +52,16 @@ pub fn calculate_response(
 
     frequencies
         .into_iter()
-        .map(|freq| calculate_point(coeffs, freq, sample_rate))
+        .map(|freq| calculate_point_single(coeffs, freq, sample_rate))
         .collect()
 }
 
 /// Calculate frequency response at a single frequency point
-fn calculate_point(coeffs: &BiquadCoeffs, frequency: f64, sample_rate: f64) -> FrequencyPoint {
+pub fn calculate_point_single(
+    coeffs: &BiquadCoeffs,
+    frequency: f64,
+    sample_rate: f64,
+) -> FrequencyPoint {
     // Normalized angular frequency
     let omega = 2.0 * PI * frequency / sample_rate;
 
