@@ -3,14 +3,58 @@
 use eframe::egui;
 use egui_plot::{Line, Plot, PlotPoints, Points};
 
+use crate::audio_player::AudioPlayer;
 use crate::biquad::{BiquadCoeffs, FilterType};
+use crate::fft_eq::FftEq;
+use crate::fir_eq::FirEq;
 use crate::frequency_response::{calculate_response, FrequencyPoint};
 use crate::geq::Geq;
+use crate::spline_eq::{ControlPoint, SplineEq};
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum AppMode {
     Single,
     Geq,
+}
+
+/// EQ Algorithm type for real-time processing
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum EqAlgorithm {
+    /// Cascaded Biquad filters (lowest latency)
+    Biquad,
+    /// Spline curve + auto-fit IIR (smooth curve)
+    SplineIir,
+    /// FIR filter (linear phase, higher latency)
+    Fir,
+    /// FFT-based (highest flexibility, highest latency)
+    Fft,
+}
+
+impl EqAlgorithm {
+    pub const ALL: [EqAlgorithm; 4] = [
+        EqAlgorithm::Biquad,
+        EqAlgorithm::SplineIir,
+        EqAlgorithm::Fir,
+        EqAlgorithm::Fft,
+    ];
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            EqAlgorithm::Biquad => "Biquad (IIR)",
+            EqAlgorithm::SplineIir => "Spline+IIR",
+            EqAlgorithm::Fir => "FIR (Linear Phase)",
+            EqAlgorithm::Fft => "FFT-based",
+        }
+    }
+
+    pub fn latency_hint(&self) -> &'static str {
+        match self {
+            EqAlgorithm::Biquad => "~0ms",
+            EqAlgorithm::SplineIir => "~0ms",
+            EqAlgorithm::Fir => "~6ms",
+            EqAlgorithm::Fft => "~46ms",
+        }
+    }
 }
 
 /// Main application state
@@ -26,6 +70,7 @@ pub struct FilterApp {
     // GEQ State
     geq: Geq,
     selected_band_index: usize,
+    eq_algorithm: EqAlgorithm,
 
     sample_rate: f64, // Hz
     show_phase: bool,
@@ -34,26 +79,43 @@ pub struct FilterApp {
     needs_update: bool,
     // Drag state
     is_dragging: bool,
+
+    // Audio Player
+    audio_player: Option<AudioPlayer>,
+    audio_error: Option<String>,
+    eq_enabled: bool,
 }
 
 impl Default for FilterApp {
     fn default() -> Self {
         let sample_rate = 44100.0;
+        let audio_player = AudioPlayer::new().ok();
+        let audio_error = if audio_player.is_none() {
+            Some("Audio output unavailable".to_string())
+        } else {
+            None
+        };
+
         let mut app = Self {
             mode: AppMode::Single,
-            filter_type: FilterType::PeakingEQ, // 默认 Peaking EQ
-            frequency: 1000.0,                  // f0 = 1000 Hz
-            q: 1.414,                           // Q = 1.414
-            gain_db: 6.0,                       // gain_db = 6 dB
+            filter_type: FilterType::PeakingEQ,
+            frequency: 1000.0,
+            q: 1.414,
+            gain_db: 6.0,
 
-            geq: Geq::new(8, sample_rate), // Default 8 bands
+            geq: Geq::new(8, sample_rate),
             selected_band_index: 0,
+            eq_algorithm: EqAlgorithm::Biquad,
 
-            sample_rate, // fs = 44100 Hz
+            sample_rate,
             show_phase: false,
             response: Vec::new(),
             needs_update: true,
             is_dragging: false,
+
+            audio_player,
+            audio_error,
+            eq_enabled: true,
         };
         app.update_response();
         app
@@ -76,7 +138,48 @@ impl FilterApp {
                 }
                 AppMode::Geq => {
                     self.geq.sample_rate = self.sample_rate; // Ensure sample rate is synced
-                    self.response = self.geq.calculate_response(512, true);
+
+                    match self.eq_algorithm {
+                        EqAlgorithm::Biquad => {
+                            self.response = self.geq.calculate_response(512, true);
+                        }
+                        EqAlgorithm::SplineIir => {
+                            let mut spline = SplineEq::new(self.sample_rate);
+                            spline.set_channels(1);
+                            let points: Vec<ControlPoint> = self
+                                .geq
+                                .bands
+                                .iter()
+                                .filter(|b| b.enabled)
+                                .map(|b| ControlPoint::new(b.frequency, b.gain_db))
+                                .collect();
+                            spline.set_points(points);
+                            spline.fit_curve();
+                            self.response = spline.get_fitted_response(512);
+                        }
+                        EqAlgorithm::Fir => {
+                            let mut fir = FirEq::new(4096, self.sample_rate);
+                            fir.set_channels(1);
+                            fir.clear_target_points();
+                            for band in &self.geq.bands {
+                                if band.enabled {
+                                    fir.add_target_point(band.frequency, band.gain_db);
+                                }
+                            }
+                            fir.design_filter();
+                            self.response = fir.get_response(512);
+                        }
+                        EqAlgorithm::Fft => {
+                            let mut fft = FftEq::new(4096, self.sample_rate);
+                            for band in &self.geq.bands {
+                                if band.enabled {
+                                    fft.add_target_point(band.frequency, band.gain_db);
+                                }
+                            }
+                            fft.ensure_updated();
+                            self.response = fft.get_response(512);
+                        }
+                    }
                 }
             }
             self.needs_update = false;
@@ -96,6 +199,93 @@ impl FilterApp {
 
         if ui.button("Force Update").clicked() {
             self.needs_update = true;
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+
+        // Audio Player Controls
+        ui.add_space(10.0);
+        ui.heading("🎵 Audio Player");
+        ui.add_space(5.0);
+
+        if let Some(ref error) = self.audio_error {
+            ui.colored_label(egui::Color32::RED, error);
+        }
+
+        if let Some(ref mut player) = self.audio_player {
+            // Playback controls
+            ui.horizontal(|ui| {
+                if player.is_playing() {
+                    if ui.button("⏸ Pause").clicked() {
+                        player.pause();
+                    }
+                } else {
+                    if ui.button("▶ Resume").clicked() {
+                        player.resume();
+                    }
+                }
+                if ui.button("⏹ Stop").clicked() {
+                    player.stop();
+                }
+            });
+
+            ui.add_space(5.0);
+
+            // File loading
+            if ui.button("📂 Load Audio File...").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Audio", &["mp3", "flac", "ogg", "wav", "m4a", "aac"])
+                    .pick_file()
+                {
+                    if let Err(e) = player.play_file(&path) {
+                        self.audio_error = Some(e);
+                    } else {
+                        self.audio_error = None;
+                    }
+                }
+            }
+
+            // Test tones
+            ui.horizontal(|ui| {
+                ui.label("Test:");
+                if ui.button("🔊 Noise").clicked() {
+                    player.play_noise();
+                }
+                if ui.button("📈 Sweep").clicked() {
+                    player.play_sweep();
+                }
+            });
+
+            ui.add_space(5.0);
+
+            // Volume
+            ui.horizontal(|ui| {
+                ui.label("Volume:");
+                let mut volume = player.volume;
+                if ui
+                    .add(egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false))
+                    .changed()
+                {
+                    player.set_volume(volume);
+                }
+            });
+
+            // EQ Enable toggle
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut self.eq_enabled, "EQ Enabled").changed() {
+                    player.set_eq_enabled(self.eq_enabled);
+                }
+            });
+
+            // Current file display
+            if let Some(ref path) = player.current_file {
+                if let Some(name) = path.file_name() {
+                    ui.label(format!("📄 {}", name.to_string_lossy()));
+                }
+            }
+        } else {
+            ui.colored_label(egui::Color32::GRAY, "Audio unavailable");
         }
 
         ui.add_space(10.0);
@@ -185,6 +375,30 @@ impl FilterApp {
     }
 
     fn render_geq_controls(&mut self, ui: &mut egui::Ui) {
+        // Algorithm Selection
+        ui.horizontal(|ui| {
+            ui.label("Algorithm:");
+            egui::ComboBox::from_id_salt("eq_algorithm")
+                .selected_text(self.eq_algorithm.name())
+                .show_ui(ui, |ui| {
+                    for alg in EqAlgorithm::ALL {
+                        let label = format!("{} ({})", alg.name(), alg.latency_hint());
+                        if ui
+                            .selectable_label(self.eq_algorithm == alg, label)
+                            .clicked()
+                        {
+                            self.eq_algorithm = alg;
+                            self.needs_update = true;
+                        }
+                    }
+                });
+        });
+        ui.label(format!("⏱ Latency: {}", self.eq_algorithm.latency_hint()));
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(8.0);
+
         // Number of bands
         ui.horizontal(|ui| {
             ui.label("Number of bands:");
@@ -512,15 +726,42 @@ impl eframe::App for FilterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.update_response();
 
-        // Request continuous repaint while dragging for smooth updates
+        // Sync EQ parameters to audio player in real-time
+        if let Some(ref player) = self.audio_player {
+            if self.eq_enabled {
+                match self.mode {
+                    AppMode::Single => {
+                        player.update_eq_single(
+                            self.frequency,
+                            self.q,
+                            self.gain_db,
+                            self.sample_rate,
+                            self.eq_algorithm,
+                        );
+                    }
+                    AppMode::Geq => {
+                        player.update_eq_from_geq(&self.geq, self.eq_algorithm);
+                    }
+                }
+            }
+        }
+
+        // Request continuous repaint while dragging or playing for smooth updates
         if self.is_dragging {
             ctx.request_repaint();
         }
+        if let Some(ref player) = self.audio_player {
+            if player.is_playing() {
+                ctx.request_repaint();
+            }
+        }
 
         egui::SidePanel::left("controls")
-            .min_width(250.0)
+            .min_width(280.0)
             .show(ctx, |ui| {
-                self.render_controls(ui);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.render_controls(ui);
+                });
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {

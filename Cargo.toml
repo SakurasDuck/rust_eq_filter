@@ -8,3 +8,7 @@ description = "2nd Order IIR Filter Frequency Response Visualizer"
 eframe = "0.29"
 egui_plot = "0.29"
 num-complex = "0.4"
+hound = "3.5"       # WAV file I/O
+rustfft = "6.2"     # FFT for FIR/FFT-based EQ
+rodio = "0.19"      # Audio playback (MP3, FLAC, OGG, WAV)
+rfd = "0.14"        # File dialogs

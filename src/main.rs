@@ -3,9 +3,14 @@
 //! A desktop application to visualize the frequency response of biquad filters.
 
 mod app;
+mod audio_io;
+mod audio_player;
 mod biquad;
+mod fft_eq;
+mod fir_eq;
 mod frequency_response;
 mod geq;
+mod spline_eq;
 
 use app::FilterApp;
 
